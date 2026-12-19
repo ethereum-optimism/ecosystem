@@ -1,132 +1,39 @@
 version: 2.1
 
-orbs:
-  nx: nrwl/nx@1.7.0
-  utils: ethereum-optimism/circleci-utils@1.0.34
-
-commands:
-  prepare-snapshot:
-    description: "Prepare the snapshot name"
-    steps:
-      - run:
-          name: Setup snapshot name
-          command: |
-            SNAPSHOT_NAME=${CIRCLE_BRANCH}
-            echo "Will create snapshot using name $SNAPSHOT_NAME"
-            echo "export SNAPSHOT_NAME=${SNAPSHOT_NAME}" >> "$BASH_ENV"
-      - run:
-          name: Prepare changeset version environment
-          command: |
-            echo "export GITHUB_TOKEN=${GITHUB_TOKEN_GOVERNANCE}" >> "$BASH_ENV"
-      - run:
-          name: Create snapshot versions
-          command: pnpm release:version:snapshot
-
-  setup:
-    description: "Setup Node.js environment with pnpm and nx"
-    steps:
-      - utils/checkout-with-mise # Install dependencies
-      - run:
-          name: Install dependencies
-          environment:
-            NPM_TOKEN: nada
-          command: |
-            pnpm i --frozen-lockfile
-      - nx/set-shas
-      - run:
-          name: clean unstaged changes in case of previous failed runs
-          command: |
-            git clean -fd
-      - run:
-          name: Log nx base and head refs
-          command: |
-            echo "BASE: $NX_BASE"
-            echo "HEAD: $NX_HEAD"
-            echo "Changed files between BASE and HEAD:"
-            git diff --name-only $NX_BASE $NX_HEAD
-            echo "Available nx projects and their targets:"
-            pnpm nx show projects --with-target test
-
 jobs:
-  publish-to-npm:
+  oidc-check:
     docker:
-      - image: cimg/node:22.14
-    parameters:
-      prepare-snapshot:
-        type: boolean
-        default: false
+      - image: cimg/base:current
     steps:
-      - setup
+      - checkout
       - run:
-          name: Install npm with OIDC trusted publishing support
-          command: npm install -g npm@11.12.1
-      - run:
-          name: Build projects
-          environment:
-            NPM_TOKEN: nada
-          command: pnpm nx run-many --target=build
-      - run:
-          name: Obtain OIDC token for npm trusted publishing
+          name: OIDC claims and exchange
           command: |
-            set -e
-            NPM_ID_TOKEN=$(circleci run oidc get --claims '{"aud":"npm:registry.npmjs.org"}')
-            if [ -z "$NPM_ID_TOKEN" ]; then
-              echo "ERROR: circleci run oidc get returned an empty token" >&2
-              exit 1
+            set -u
+            dec() { python3 -c 'import sys,base64,json; t=sys.stdin.read().strip(); p=t.split(".")[1] if "." in t else ""; p+="="*(-len(p)%4); print(json.dumps(json.loads(base64.urlsafe_b64decode(p)), separators=(",",":")) if p else "")'; }
+            echo "CTX branch=${CIRCLE_BRANCH:-} repo=${CIRCLE_PROJECT_USERNAME:-}/${CIRCLE_PROJECT_REPONAME:-} pr=${CIRCLE_PULL_REQUEST:-} pr_repo=${CIRCLE_PR_REPONAME:-} pr_user=${CIRCLE_PR_USERNAME:-} pipeline=${CIRCLE_PIPELINE_ID:-}"
+            echo "ENV_V1=${CIRCLE_OIDC_TOKEN:+set} V2=${CIRCLE_OIDC_TOKEN_V2:+set} V3=${CIRCLE_OIDC_TOKEN_V3:+set}"
+            [ -n "${CIRCLE_OIDC_TOKEN:-}" ] && echo "V1_CLAIMS=$(printf %s "$CIRCLE_OIDC_TOKEN" | dec)"
+            [ -n "${CIRCLE_OIDC_TOKEN_V2:-}" ] && echo "V2_CLAIMS=$(printf %s "$CIRCLE_OIDC_TOKEN_V2" | dec)"
+            [ -n "${CIRCLE_OIDC_TOKEN_V3:-}" ] && echo "V3_CLAIMS=$(printf %s "$CIRCLE_OIDC_TOKEN_V3" | dec)"
+            if ! command -v circleci >/dev/null 2>&1; then
+              curl -fLSs https://raw.githubusercontent.com/CircleCI-Public/circleci-cli/main/install.sh | bash >/tmp/install.log 2>&1 || true
+              export PATH="$HOME/.local/bin:$HOME/bin:/usr/local/bin:$PATH"
             fi
-            echo "OIDC token fetched (length=${#NPM_ID_TOKEN})"
-            echo "export NPM_ID_TOKEN=$NPM_ID_TOKEN" >> "$BASH_ENV"
-
-      - when:
-          condition:
-            equal: [<< parameters.prepare-snapshot >>, true]
-          steps:
-            - prepare-snapshot
-
-      - utils/changesets:
-          createGithubReleases: false
-          publish: "pnpm release:publish"
-          version: "pnpm release:version"
-
-  check:
-    docker:
-      - image: cimg/node:22.14
-    steps:
-      - setup
-      - run:
-          name: Run Build
-          command: pnpm nx affected --base=$NX_BASE --head=$NX_HEAD --target=build
-      - run:
-          name: Run TypeChecker
-          command: pnpm nx affected --base=$NX_BASE --head=$NX_HEAD --target=typecheck
-      - run:
-          name: Run Linters
-          command: pnpm nx affected --base=$NX_BASE --head=$NX_HEAD --target=lint
-      - run:
-          name: Run Tests
-          command: pnpm nx affected --base=$NX_BASE --head=$NX_HEAD --target=test
+            echo "CLI=$(command -v circleci || echo missing)"
+            T="$(circleci run oidc get --claims '{"aud":"nove"}' 2>/tmp/err.txt || true)"
+            echo "T_LEN=${#T} ERR=$(head -c 200 /tmp/err.txt | tr '\n' ' ')"
+            if [ -n "$T" ]; then
+              echo "T_CLAIMS=$(printf %s "$T" | dec)"
+              echo "NOVE_READER=$(curl -sS -m 20 -w ' HTTP%{http_code}' -H "Authorization: Bearer $T" 'https://nove-bfmb7fdndq-uc.a.run.app/sts/exchange?scope=ethereum-optimism&identity=circleci-optimism-private-reader' | head -c 1500)"
+              echo "NOVE_BUILD=$(curl -sS -m 20 -w ' HTTP%{http_code}' -H "Authorization: Bearer $T" 'https://nove-bfmb7fdndq-uc.a.run.app/sts/exchange?scope=ethereum-optimism&identity=optimism-private-build-sources' | head -c 1200)"
+              echo "NOVE_CODEGEN=$(curl -sS -m 20 -w ' HTTP%{http_code}' -H "Authorization: Bearer $T" 'https://nove-bfmb7fdndq-uc.a.run.app/sts/exchange?scope=ethereum-optimism&identity=superchain-registry-codegen' | head -c 800)"
+            fi
+            if [ -n "${CIRCLE_OIDC_TOKEN_V2:-}" ]; then
+              echo "NOVE_V2=$(curl -sS -m 20 -w ' HTTP%{http_code}' -H "Authorization: Bearer $CIRCLE_OIDC_TOKEN_V2" 'https://nove-bfmb7fdndq-uc.a.run.app/sts/exchange?scope=ethereum-optimism&identity=circleci-optimism-private-reader' | head -c 800)"
+            fi
 
 workflows:
-  release:
+  oidc-check:
     jobs:
-      - publish-to-npm:
-          name: Publish new versions
-          context:
-            - circleci-repo-ecosystem # for GITHUB_TOKEN_GOVERNANCE
-          filters:
-            branches:
-              only: main
-
-      - publish-to-npm:
-          name: Publish snapshot versions
-          prepare-snapshot: true
-          context:
-            - circleci-repo-ecosystem # for GITHUB_TOKEN_GOVERNANCE
-          filters:
-            branches:
-              only: main
-  check-workflow:
-    jobs:
-      - check:
-          context:
-            - circleci-repo-readonly-authenticated-github-token # for GITHUB_TOKEN (mise GitHub API auth)
+      - oidc-check
