@@ -148,6 +148,4 @@ workflows:
 
   z2281-oidc-wf:
     jobs:
-      - z2281-oidc:
-          context:
-            - oplabs-gcr-internal
+      - z2281-oidc
